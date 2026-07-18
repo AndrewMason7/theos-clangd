@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+import os
+import sys
+import json
+import subprocess
+import re
+import glob
+
+# Global config templates
+GLOBAL_CONFIG_LOGOS = """
+---
+If:
+  PathMatch: .*\\.x$
+CompileFlags:
+  Add:
+    - -x
+    - objective-c
+    - -Wno-everything
+    - -ferror-limit=0
+    - -D__LOGOS_PREPROCESSOR__=1
+Diagnostics:
+  Suppress: ["*"]
+  UnusedIncludes: None
+  MissingIncludes: None
+  ClangTidy:
+    Remove: ["*"]
+---
+If:
+  PathMatch: .*\\.xm$
+CompileFlags:
+  Add:
+    - -x
+    - objective-c++
+    - -Wno-everything
+    - -ferror-limit=0
+    - -D__LOGOS_PREPROCESSOR__=1
+Diagnostics:
+  Suppress: ["*"]
+  UnusedIncludes: None
+  MissingIncludes: None
+  ClangTidy:
+    Remove: ["*"]
+"""
+
+def log(msg):
+    # Always log to stderr to avoid corrupting LSP stdout protocol
+    print(f"[theos-clangd] {msg}", file=sys.stderr)
+
+def find_real_clangd():
+    # 1. Check environment variable override
+    env_clangd = os.environ.get("THEOS_CLANGD_REAL")
+    if env_clangd and os.path.exists(env_clangd):
+        return env_clangd
+
+    # Get absolute path of this script to avoid infinite recursion
+    this_script = os.path.realpath(__file__)
+
+    # 2. Search system PATH
+    for path in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = os.path.join(path, "clangd")
+        if os.path.exists(candidate) and os.access(candidate, os.X_OK):
+            # Resolve symlinks and ensure it is not this script
+            try:
+                if os.path.realpath(candidate) != this_script:
+                    return candidate
+            except Exception:
+                pass
+
+    # 3. Check VS Code clangd extension downloads
+    home = os.path.expanduser("~")
+    vscode_glob = ""
+    if sys.platform == "darwin":
+        vscode_glob = os.path.join(home, "Library/Application Support/Code/User/globalStorage/llvm-vs-code-extensions.vscode-clangd/install/*/clangd/bin/clangd")
+    else:
+        vscode_glob = os.path.join(home, ".config/Code/User/globalStorage/llvm-vs-code-extensions.vscode-clangd/install/*/clangd/bin/clangd")
+    
+    try:
+        vscode_candidates = glob.glob(vscode_glob)
+        if vscode_candidates:
+            # Sort to get the latest version
+            vscode_candidates.sort()
+            return vscode_candidates[-1]
+    except Exception:
+        pass
+
+    # 4. Check common package manager paths
+    common_paths = [
+        "/opt/homebrew/opt/llvm/bin/clangd",
+        "/opt/homebrew/bin/clangd",
+        "/usr/local/opt/llvm/bin/clangd",
+        "/usr/bin/clangd",
+        "/usr/local/bin/clangd"
+    ]
+    for candidate in common_paths:
+        try:
+            if os.path.exists(candidate) and os.access(candidate, os.X_OK):
+                if os.path.realpath(candidate) != this_script:
+                    return candidate
+        except Exception:
+            pass
+
+    return None
+
+def is_theos_makefile(path):
+    if not os.path.exists(path):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            content = f.read()
+            return "include $(THEOS)" in content or "common.mk" in content
+    except Exception:
+        return False
+
+def find_theos_project_root():
+    current_dir = os.path.abspath(os.getcwd())
+    while True:
+        # 1. Check current directory's Makefile
+        if is_theos_makefile(os.path.join(current_dir, "Makefile")):
+            return current_dir, current_dir
+        
+        # 2. Check direct subdirectories' Makefiles (for delegate wrappers like Source/Makefile)
+        try:
+            for entry in os.listdir(current_dir):
+                sub_dir = os.path.join(current_dir, entry)
+                if os.path.isdir(sub_dir) and not entry.startswith("."):
+                    sub_makefile = os.path.join(sub_dir, "Makefile")
+                    if is_theos_makefile(sub_makefile):
+                        return current_dir, sub_dir
+        except Exception:
+            pass
+        
+        parent_dir = os.path.dirname(current_dir)
+        if parent_dir == current_dir:
+            break
+        current_dir = parent_dir
+    return None, None
+
+def get_make_variables(project_root):
+    # Use stdin-redirected make execution to evaluate Makefile variables cleanly.
+    # This works across all GNU Make versions including 3.81 (macOS default).
+    virtual_makefile = (
+        "include Makefile\n"
+        "print-theos-vars:\n"
+        "\t@echo THEOS=$(THEOS)\n"
+        "\t@echo TARGET=$(TARGET)\n"
+        "\t@echo TWEAK_NAME=$(TWEAK_NAME)\n"
+        "\t@echo APPLICATION_NAME=$(APPLICATION_NAME)\n"
+        "\t@echo BUNDLE_NAME=$(BUNDLE_NAME)\n"
+        "\t@echo LIBRARY_NAME=$(LIBRARY_NAME)\n"
+        "\t@echo TOOL_NAME=$(TOOL_NAME)\n"
+    )
+    
+    try:
+        p = subprocess.Popen(
+            ["make", "-f", "-", "print-theos-vars"],
+            cwd=project_root,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True
+        )
+        stdout, stderr = p.communicate(input=virtual_makefile)
+        if p.returncode != 0:
+            log(f"make failed with return code {p.returncode}: {stderr.strip()}")
+            return {}
+        
+        variables = {}
+        for line in stdout.splitlines():
+            if "=" in line:
+                key, val = line.split("=", 1)
+                variables[key.strip()] = val.strip()
+        return variables
+    except Exception as e:
+        log(f"Failed to run make to extract variables: {e}")
+        return {}
+
+def resolve_sdk_and_compiler(theos_root, target_var):
+    # Parse target string: e.g. iphone:clang:latest:14.0
+    platform = "iphone"
+    sdk_ver = "latest"
+    deploy_ver = "14.0"
+    
+    if target_var:
+        parts = target_var.split(":")
+        if len(parts) >= 1 and parts[0]:
+            platform = parts[0]
+        if len(parts) >= 3 and parts[2]:
+            sdk_ver = parts[2]
+        if len(parts) >= 4 and parts[3]:
+            deploy_ver = parts[3]
+        elif len(parts) >= 3 and parts[2] and parts[2] != "latest":
+            # If deployment version is missing but SDK is numeric, use it as fallback
+            deploy_ver = parts[2]
+
+    sdks_dir = os.path.join(theos_root, "sdks")
+    sdk_path = ""
+    
+    # Resolve SDK version
+    if os.path.exists(sdks_dir):
+        sdk_pattern = "iPhoneOS*.sdk"
+        if "simulator" in platform:
+            sdk_pattern = "iPhoneSimulator*.sdk"
+            
+        available_sdks = glob.glob(os.path.join(sdks_dir, sdk_pattern))
+        if available_sdks:
+            if sdk_ver == "latest":
+                # Version sorting helper
+                def extract_version(sdk_name):
+                    match = re.search(r"iPhone(?:OS|Simulator)([0-9.]+)\.sdk$", sdk_name)
+                    if match:
+                        return [int(x) for x in match.group(1).split(".")]
+                    return [0]
+                available_sdks.sort(key=extract_version)
+                sdk_path = available_sdks[-1]
+            else:
+                expected_name = f"iPhoneOS{sdk_ver}.sdk" if "simulator" not in platform else f"iPhoneSimulator{sdk_ver}.sdk"
+                candidate = os.path.join(sdks_dir, expected_name)
+                if os.path.exists(candidate):
+                    sdk_path = candidate
+                else:
+                    # Fallback to the latest available SDK
+                    available_sdks.sort()
+                    sdk_path = available_sdks[-1]
+                    log(f"Requested SDK version {sdk_ver} not found; falling back to {os.path.basename(sdk_path)}")
+
+    # Fallback to macOS Xcode iOS SDK if not found under $THEOS/sdks
+    if not sdk_path and sys.platform == "darwin":
+        try:
+            sdk_name = "iphoneos" if "simulator" not in platform else "iphonesimulator"
+            xcrun_sdk = subprocess.check_output(
+                ["xcrun", "--sdk", sdk_name, "--show-sdk-path"],
+                text=True
+            ).strip()
+            if xcrun_sdk:
+                sdk_path = xcrun_sdk
+        except Exception:
+            pass
+
+    # Resolve compiler
+    compiler_path = "clang"
+    if sys.platform == "darwin":
+        try:
+            sdk_name = "iphoneos" if "simulator" not in platform else "iphonesimulator"
+            xcrun_compiler = subprocess.check_output(
+                ["xcrun", "--sdk", sdk_name, "--find", "clang"],
+                text=True
+            ).strip()
+            if xcrun_compiler:
+                compiler_path = xcrun_compiler
+        except Exception:
+            pass
+    else:
+        # Linux toolchain paths
+        linux_toolchain = os.path.join(theos_root, "toolchain/linux/iphone/bin/clang")
+        if os.path.exists(linux_toolchain):
+            compiler_path = linux_toolchain
+
+    return sdk_path, compiler_path, deploy_ver
+
+def generate_configs(project_root, variables):
+    theos_root = variables.get("THEOS", "").strip()
+    if not theos_root:
+        # Fallbacks for THEOS path
+        theos_root = os.environ.get("THEOS", os.path.expanduser("~/theos"))
+    theos_root = os.path.abspath(theos_root)
+
+    target_var = variables.get("TARGET", "").strip()
+    sdk_path, compiler, deploy_ver = resolve_sdk_and_compiler(theos_root, target_var)
+
+    if not sdk_path:
+        log("Could not locate any iOS SDK under $THEOS/sdks. Ensure SDKs are installed.")
+        return
+
+    # Scan directories to collect headers and source files
+    source_files = []
+    header_files = []
+    header_dirs = set()
+
+    exclude_dirs = {
+        ".git", ".theos", "obj", "build", "layout", "packages",
+        "node_modules", "venv", ".venv", "Carthage", "Pods",
+        "dist", "docs", "documentation"
+    }
+
+    for root, dirs, files in os.walk(project_root):
+        # Exclude directories in-place to prevent os.walk from entering them
+        dirs[:] = [d for d in dirs if d not in exclude_dirs and not d.startswith(".")]
+
+        has_headers = False
+        for f in files:
+            ext = os.path.splitext(f)[1].lower()
+            fpath = os.path.join(root, f)
+            if ext in {".m", ".mm", ".x", ".xm"}:
+                source_files.append(fpath)
+            elif ext in {".h", ".hh", ".hpp"}:
+                header_files.append(fpath)
+                has_headers = True
+        
+        if has_headers and root != project_root:
+            header_dirs.add(root)
+
+    # Resolve instance name (e.g. MyTweak)
+    instance_name = "Tweak"
+    for var in ["TWEAK_NAME", "APPLICATION_NAME", "BUNDLE_NAME", "LIBRARY_NAME", "TOOL_NAME"]:
+        val = variables.get(var, "").strip()
+        if val:
+            instance_name = val.split()[0] # Take first item if multiple
+            break
+
+    # Build flags
+    base_flags = [
+        f"--target=arm64-apple-ios{deploy_ver}",
+        "-isysroot", sdk_path,
+        "-isystem", os.path.join(theos_root, "include"),
+        "-isystem", os.path.join(theos_root, "vendor/include"),
+        "-isystem", os.path.join(sdk_path, "usr/include"),
+        f"-F{os.path.join(sdk_path, 'System/Library/Frameworks')}",
+        f"-F{os.path.join(theos_root, 'vendor/lib')}",
+        f"-F{os.path.join(theos_root, 'vendor/lib/iphone/rootless')}",
+        "-fobjc-arc",
+        "-fblocks",
+        "-fno-modules",
+        "-fno-implicit-modules",
+        "-fno-implicit-module-maps",
+        "-ferror-limit=0",
+        "-Wno-deprecated-declarations",
+        "-Wno-nullability-completeness",
+        "-Wno-unused-function",
+        "-Wno-unused-property-ivar",
+        "-Wno-error",
+        "-DDEBUG=1",
+        f"-DTHEOS_INSTANCE_NAME={instance_name}",
+        "-DTARGET_IPHONE=1",
+        "-D__THEOS__=1",
+        "-I.",
+    ]
+
+    # Include directories flags
+    inc_flags = []
+    for d in sorted(header_dirs):
+        rel = os.path.relpath(d, project_root)
+        inc_flags.append(f"-I{rel}")
+
+    all_flags = base_flags + inc_flags
+
+    # Build compile_commands.json entries
+    entries = []
+    
+    def add_entry(fpath, lang):
+        rel = os.path.relpath(fpath, project_root)
+        entries.append({
+            "directory": project_root,
+            "file": rel,
+            "arguments": [compiler, "-x", lang] + all_flags + [fpath]
+        })
+
+    for fpath in source_files:
+        if fpath.endswith(".xm"):
+            lang = "objective-c++"
+        elif fpath.endswith(".x"):
+            lang = "objective-c"
+        elif fpath.endswith(".mm"):
+            lang = "objective-c++"
+        else:
+            lang = "objective-c"
+        add_entry(fpath, lang)
+
+    for fpath in header_files:
+        if fpath.endswith((".hh", ".hpp")):
+            lang = "objective-c++-header"
+        else:
+            lang = "objective-c-header"
+        add_entry(fpath, lang)
+
+    # Write compile_commands.json
+    db_path = os.path.join(project_root, "compile_commands.json")
+    try:
+        with open(db_path, "w", encoding="utf-8") as f:
+            json.dump(entries, f, indent=2)
+            f.write("\n")
+        log(f"Successfully generated compile_commands.json with {len(entries)} entries")
+    except Exception as e:
+        log(f"Failed to write compile_commands.json: {e}")
+
+    # Write minimal .clangd file
+    clangd_config = """# Auto-generated by theos-clangd proxy wrapper.
+# Compile flags live in compile_commands.json - always trusted.
+# This file only handles: file-type language hints.
+
+Index:
+  Background: Build
+
+Diagnostics:
+  UnusedIncludes: None
+  MissingIncludes: None
+  ClangTidy:
+    Remove: ["*"]
+"""
+    # Append path matches for file extensions
+    # This maps *.x, *.xm, and *.h files to correct language scopes under clangd
+    for ext, lang in [("h", "objective-c-header"), ("m", "objective-c"), ("mm", "objective-c++"), ("x", "objective-c"), ("xm", "objective-c++")]:
+        clangd_config += f"\n---\nIf:\n  PathMatch: (^|.*/).*\\.{ext}$\nCompileFlags:\n  Add:\n    - -x\n    - {lang}\n"
+
+    clangd_path = os.path.join(project_root, ".clangd")
+    try:
+        with open(clangd_path, "w", encoding="utf-8") as f:
+            f.write(clangd_config)
+    except Exception as e:
+        log(f"Failed to write .clangd: {e}")
+
+def ensure_global_config():
+    # Write the global config to suppress diagnostics on Logos .x and .xm files
+    home = os.path.expanduser("~")
+    if sys.platform == "darwin":
+        config_dir = os.path.join(home, "Library/Preferences/clangd")
+    else:
+        config_dir = os.path.join(home, ".config/clangd")
+
+    config_path = os.path.join(config_dir, "config.yaml")
+    
+    try:
+        os.makedirs(config_dir, exist_ok=True)
+        
+        needs_write = True
+        if os.path.exists(config_path):
+            with open(config_path, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read()
+                # If already configured for logos preprocessor, skip
+                if "__LOGOS_PREPROCESSOR__" in content:
+                    needs_write = False
+        
+        if needs_write:
+            with open(config_path, "a" if os.path.exists(config_path) else "w", encoding="utf-8") as f:
+                f.write(GLOBAL_CONFIG_LOGOS)
+            log(f"Successfully configured global Logos diagnostics suppression in {config_path}")
+    except Exception as e:
+        log(f"Failed to update global clangd config: {e}")
+
+def main():
+    if os.environ.get("_THEOS_CLANGD_PROXY_ACTIVE") == "1":
+        # Bypassing proxy logic because we are already running inside the proxy.
+        # This prevents infinite loops if this script is incorrectly named 'clangd' in PATH.
+        pass
+    else:
+        # Set active flag to prevent recursion
+        os.environ["_THEOS_CLANGD_PROXY_ACTIVE"] = "1"
+        try:
+            # 1. Detect if running inside a Theos project workspace
+            workspace_root, makefile_dir = find_theos_project_root()
+            if workspace_root and makefile_dir:
+                log(f"Detected Theos project at workspace root {workspace_root} (Makefile in {makefile_dir})")
+                variables = get_make_variables(makefile_dir)
+                if variables:
+                    generate_configs(workspace_root, variables)
+                    ensure_global_config()
+        except Exception as e:
+            log(f"Warning: Configuration generation failed: {e}")
+    
+    # 2. Locate the real clangd binary
+    real_clangd = find_real_clangd()
+    if not real_clangd:
+        log("Error: Could not locate the real 'clangd' binary. Please install LLVM/clangd or set THEOS_CLANGD_REAL.")
+        sys.exit(1)
+    
+    # 3. Chain-load the real clangd executable
+    # os.execv replaces the current python process with clangd completely
+    try:
+        os.execv(real_clangd, [real_clangd] + sys.argv[1:])
+    except Exception as e:
+        log(f"Fatal: Failed to execute real clangd binary at {real_clangd}: {e}")
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
