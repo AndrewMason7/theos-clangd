@@ -257,7 +257,7 @@ def resolve_sdk_and_compiler(theos_root, target_var):
 
     return sdk_path, compiler_path, deploy_ver
 
-def generate_configs(project_root, variables):
+def generate_configs(project_root, makefile_dir, variables):
     theos_root = variables.get("THEOS", "").strip()
     if not theos_root:
         # Fallbacks for THEOS path
@@ -298,6 +298,8 @@ def generate_configs(project_root, variables):
         
         if has_headers and root != project_root:
             header_dirs.add(root)
+            
+    header_dirs.add(makefile_dir)
 
     # Resolve instance name (e.g. MyTweak)
     instance_name = "Tweak"
@@ -451,7 +453,7 @@ def main():
                 log(f"Detected Theos project at workspace root {workspace_root} (Makefile in {makefile_dir})")
                 variables = get_make_variables(makefile_dir)
                 if variables:
-                    generate_configs(workspace_root, variables)
+                    generate_configs(workspace_root, makefile_dir, variables)
                     ensure_global_config()
         except Exception as e:
             log(f"Warning: Configuration generation failed: {e}")
