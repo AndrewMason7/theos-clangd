@@ -16,3 +16,4 @@ Thumbs.db
 # Local editor/compiler configs (in case generated locally during testing)
 .clangd
 compile_commands.json
+clangd.code-workspace
